@@ -85,6 +85,40 @@ def _get_aiter_sparse_prefill_opus() -> Callable[..., torch.Tensor] | None:
     return pa_sparse_prefill_opus
 
 
+@functools.cache
+def _cached_zero_indptr(size: int, device: torch.device) -> torch.Tensor:
+    return torch.zeros(size, device=device, dtype=torch.int32)
+
+
+def _zero_indptr(size: int, device: torch.device) -> torch.Tensor:
+    # A captured graph only fills the tensor on replay, so do not cache that one.
+    if torch.cuda.is_current_stream_capturing():
+        return torch.zeros(size, device=device, dtype=torch.int32)
+    return _cached_zero_indptr(size, device)
+
+
+@functools.cache
+def _get_aiter_mla_sparse_decode() -> (
+    tuple[Callable[..., bool], Callable[..., torch.Tensor]] | None
+):
+    try:
+        from aiter.ops.asm.mla_sparse_decode import (
+            mla_sparse_decode,
+            mla_sparse_decode_supports,
+        )
+    except ImportError:
+        return None
+    logger.info_once("Using AITER for sparse MLA decode on gfx942")
+    return mla_sparse_decode_supports, mla_sparse_decode
+
+
+def _can_use_aiter_mla_sparse_decode() -> bool:
+    """Cheap gate. The AITER import runs only after this passes."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    return _ON_GFX942 and rocm_aiter_ops.is_mla_enabled()
+
+
 # Conservative perf gate, not a correctness bound: OPUS is correct for any query
 # count, but Triton stays faster below this measured crossover.
 _GFX950_AITER_SPARSE_PREFILL_OPUS_MIN_QUERIES = 1024
@@ -4743,7 +4777,7 @@ def _rocm_sparse_attn_decode_ragged_triton(
     else:
         extra_cache = main_cache
         extra_indices = torch.empty(0, device=q.device, dtype=torch.int32)
-        extra_indptr = torch.zeros(num_queries + 1, device=q.device, dtype=torch.int32)
+        extra_indptr = _zero_indptr(num_queries + 1, q.device)
 
     out_scale = None
     if out_mxfp8 is not None:
@@ -4847,6 +4881,32 @@ def _rocm_sparse_attn_decode_ragged_triton(
         num_splits = _decode_num_splits(
             num_queries, heads_blocks, avg_main_len, avg_extra_len, block_k
         )
+
+    if (
+        has_attn_sink
+        and inv_rope_positions is not None
+        and inv_rope_cos_sin_cache is not None
+        and out.is_contiguous()
+        and _can_use_aiter_mla_sparse_decode()
+        and (aiter_decode := _get_aiter_mla_sparse_decode()) is not None
+    ):
+        supports, decode = aiter_decode
+        if supports(q, main_cache, extra_cache, num_splits):
+            return decode(
+                q,
+                main_cache,
+                main_indices,
+                main_indptr,
+                extra_cache,
+                extra_indices,
+                extra_indptr,
+                attn_sink,
+                inv_rope_positions.long(),
+                inv_rope_cos_sin_cache.float(),
+                scale,
+                num_splits,
+                out,
+            )
 
     base_workgroups = num_queries * heads_blocks
     adaptive_splits = (
@@ -5311,7 +5371,13 @@ def rocm_sparse_attn_decode(
         direct_out = None
     else:
         assert output is not None
-        direct_out = output if _ON_GFX950 and output.dtype == torch.bfloat16 else None
+        writes_output = _ON_GFX950 or (
+            _can_use_aiter_mla_sparse_decode()
+            and _get_aiter_mla_sparse_decode() is not None
+        )
+        direct_out = (
+            output if writes_output and output.dtype == torch.bfloat16 else None
+        )
     attn_out = _rocm_sparse_attn_decode_triton(
         q=q,
         main_cache=swa_k_cache,
