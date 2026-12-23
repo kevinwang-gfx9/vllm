@@ -9,6 +9,7 @@ state and the recurrent state in place:
 * the vLLM HIP kernel `ops.fused_kda_decode` (gfx942 / gfx950), and
 * AITER's Gluon kernels behind `rocm_aiter_ops` (CDNA4+): the packed
   non-spec decode and the speculative-decode `fused_recurrent_kda`.
+* AITER's packed non-spec decode with BF16 recurrent states (gfx942).
 
 Every output of each is compared against the unfused path the AMD layer falls
 back to, with the argument layout the layer itself uses.
@@ -39,6 +40,15 @@ def _aiter_gluon_kda_available() -> bool:
     return get_cdna_version() >= 4 and rocm_aiter_ops._kda_gluon_decode_importable()
 
 
+def _aiter_bf16_state_kda_available() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.platforms.rocm import on_gfx942
+
+    return on_gfx942() and rocm_aiter_ops._kda_packed_decode_gfx942_importable()
+
+
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(), reason="ROCm-only KDA decode kernels"
 )
@@ -49,6 +59,10 @@ requires_hip_kernel_arch = pytest.mark.skipif(
 requires_aiter_gluon_kda = pytest.mark.skipif(
     not _aiter_gluon_kda_available(),
     reason="AITER Gluon KDA decode needs CDNA4+ and an AITER build that ships it",
+)
+requires_aiter_bf16_state_kda = pytest.mark.skipif(
+    not _aiter_bf16_state_kda_available(),
+    reason="Needs gfx942 and an AITER build with its BF16-state KDA decode kernel",
 )
 
 # Kimi-K3 KDA: 96 heads x 128, conv width 4, gate_lower_bound -5.0.
@@ -78,6 +92,7 @@ class KdaDecodeInputs:
         num_slots: int,
         seed: int = 0,
         num_spec: int = 0,
+        state_dtype: torch.dtype = torch.float32,
     ) -> None:
         torch.manual_seed(seed)
         device = "cuda"
@@ -120,7 +135,7 @@ class KdaDecodeInputs:
                 dtype=torch.float32,
             )
             * 0.1
-        )
+        ).to(state_dtype)
         self.g1 = (
             torch.randn(1, num_tokens, num_heads, HEAD_DIM, device=device, dtype=DTYPE)
             * 0.5
@@ -143,6 +158,24 @@ class KdaDecodeInputs:
         self.state_indices = (
             torch.randperm(num_slots - 1, device=device)[:num_tokens] + 1
         ).to(torch.int32)
+
+    def make_sums_cancel(self) -> None:
+        """Make every sum exactly 0, so the order of the additions shows."""
+        a, b, rest = torch.randperm(HEAD_DIM, device="cuda").split([32, 32, 64])
+        heads = (self.num_heads, HEAD_DIM)
+        for t in (
+            self.mixed_qkv.unflatten(-1, (3, *heads)),
+            self.conv_state.unflatten(-1, (3, *heads)),
+            self.conv_weights.T.unflatten(-1, (3, *heads)),
+            self.decode_conv1d_weight.unflatten(-1, heads),
+            self.g1,
+            self.dt_bias.view(heads),
+        ):
+            t[..., b] = t[..., a]
+        self.conv_weights[2 * self.dim :] = 0
+        self.decode_conv1d_weight[2] = 0
+        self.recurrent_state[..., b] = -self.recurrent_state[..., a]
+        self.recurrent_state[..., rest] = 0
 
     def conv_state_view(self, state: torch.Tensor) -> torch.Tensor:
         return state.transpose(-1, -2)
@@ -173,6 +206,7 @@ def _run_triton_chain(
     from vllm.models.kimi_k3.amd.ops.third_party.kda import (
         fused_recurrent_kda_packed_decode,
     )
+    from vllm.third_party.flash_linear_attention.ops.kda import rms_norm_gated
 
     conv_state = inp.conv_state.clone()
     recurrent_state = inp.recurrent_state.clone()
@@ -197,7 +231,18 @@ def _run_triton_chain(
         initial_state=recurrent_state,
         state_indices=inp.state_indices,
     )
-    out = _gated_rmsnorm(core_attn_out, inp.g2, inp.norm_weight_bf16, NORM_EPS)
+    if recurrent_state.dtype == torch.bfloat16:
+        # The norm kernel the layer runs, so that results can be compared exactly.
+        out = rms_norm_gated(
+            core_attn_out,
+            inp.g2.unsqueeze(0),
+            inp.norm_weight_bf16,
+            None,
+            activation="sigmoid",
+            eps=NORM_EPS,
+        )
+    else:
+        out = _gated_rmsnorm(core_attn_out, inp.g2, inp.norm_weight_bf16, NORM_EPS)
     return out, conv_state, recurrent_state
 
 
@@ -367,6 +412,9 @@ def test_decode_weights_staged_after_loading(
     monkeypatch.setattr(
         rocm_aiter_ops, "is_kda_gluon_prefill_available", lambda: aiter_available
     )
+    monkeypatch.setattr(
+        rocm_aiter_ops, "is_kda_bf16_state_decode_available", lambda: aiter_available
+    )
     config = KimiLinearConfig(
         hidden_size=256,
         linear_attn_config={
@@ -385,17 +433,16 @@ def test_decode_weights_staged_after_loading(
         layer = KimiK3DeltaAttention(
             config, vllm_config, prefix="model.layers.0.self_attn"
         )
-    use_aiter = aiter_available and state_dtype == "float32"
-    assert layer.use_aiter_decode == use_aiter
+    assert layer.use_aiter_decode == aiter_available
     expected_prefill = (
         "gluon"
-        if use_aiter
+        if aiter_available and state_dtype == "float32"
         else "fused"
         if is_fused_kda_chunk_supported()
         else "triton"
     )
     assert layer.kda_prefill_backend == expected_prefill
-    if state_dtype == "bfloat16":
+    if state_dtype == "bfloat16" and not aiter_available:
         # Neither FP32-only decode backend may stage weights or take its fast path.
         assert layer.decode_conv1d_weight is None
         assert layer.decode_norm_weight is None
@@ -637,6 +684,31 @@ def _run_spec_triton_chain(
     )
     out = _gated_rmsnorm(core_attn_out, inp.g2, inp.norm_weight_bf16, NORM_EPS)
     return out, conv_state, recurrent_state
+
+
+@requires_aiter_bf16_state_kda
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("num_heads", [12, 24, 96])
+@pytest.mark.parametrize("num_tokens", [1, 7, 128])
+@torch.inference_mode()
+def test_aiter_bf16_state_decode_same_bits_as_triton_chain(
+    num_heads: int, num_tokens: int, cancel: bool
+) -> None:
+    num_slots = max(num_tokens, 4) + 3
+    inp = KdaDecodeInputs(num_tokens, num_heads, num_slots, state_dtype=torch.bfloat16)
+    if cancel:
+        inp.make_sums_cancel()
+    if num_tokens > 1:
+        inp.state_indices[-1] = 0
+
+    expected = _run_triton_chain(inp)
+    actual = _run_aiter_packed_decode(inp)
+    for got, want in zip(actual, expected):
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    untouched = torch.ones(num_slots, dtype=torch.bool, device="cuda")
+    untouched[inp.state_indices[inp.state_indices > 0].long()] = False
+    assert torch.equal(actual[1][untouched], inp.conv_state[untouched])
+    assert torch.equal(actual[2][untouched], inp.recurrent_state[untouched])
 
 
 def _run_aiter_spec(

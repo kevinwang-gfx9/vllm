@@ -189,12 +189,22 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         # into one kernel, which wants a width-major fp32 conv weight staged at
         # load time. Everything else keeps the [channel, width] layout.
         conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()
-        # AITER's Gluon kernels currently require FP32 recurrent states.
-        self.use_aiter_decode = recurrent_state_dtype == torch.float32 and bool(
-            rocm_aiter_ops.is_kda_gluon_decode_available()
+        # AITER's Gluon kernels currently require FP32 recurrent states. Its
+        # gfx942 kernel takes BF16 ones, without speculative decoding.
+        use_aiter_bf16_decode = (
+            vllm_config.model_config.dtype == torch.bfloat16
+            and conv_state_dtype == recurrent_state_dtype == torch.bfloat16
+            and (self.head_dim, self.conv_size, self.num_spec) == (128, 4, 0)
+            and kda_config.get("gate_lower_bound") is not None
+            and not is_conv_state_dim_first()
+            and bool(rocm_aiter_ops.is_kda_bf16_state_decode_available())
         )
-        self.aiter_supports_strided_state = False
-        if self.use_aiter_decode:
+        self.use_aiter_decode = use_aiter_bf16_decode or (
+            recurrent_state_dtype == torch.float32
+            and bool(rocm_aiter_ops.is_kda_gluon_decode_available())
+        )
+        self.aiter_supports_strided_state = use_aiter_bf16_decode
+        if self.use_aiter_decode and not use_aiter_bf16_decode:
             from aiter.ops.triton.attention.kda import fused_recurrent_kda as aiter_kda
 
             self.aiter_supports_strided_state = bool(

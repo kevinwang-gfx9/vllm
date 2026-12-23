@@ -3128,6 +3128,27 @@ class rocm_aiter_ops:
             and cls._kda_gluon_decode_importable()
         )
 
+    @staticmethod
+    def _kda_packed_decode_gfx942_importable() -> bool:
+        try:
+            from aiter.ops.asm import kda_packed_decode  # noqa: F401
+
+            return True
+        except (ImportError, ModuleNotFoundError):
+            return False
+
+    @classmethod
+    @if_aiter_supported
+    def is_kda_bf16_state_decode_available(cls) -> bool:
+        """Check if AITER's gfx942 KDA decode kernel for BF16 states can run here."""
+        from vllm.platforms.rocm import on_gfx942
+
+        return (
+            cls._AITER_ENABLED
+            and on_gfx942()
+            and cls._kda_packed_decode_gfx942_importable()
+        )
+
     @classmethod
     @if_aiter_supported
     def is_mega_mhc_available(cls) -> bool:
