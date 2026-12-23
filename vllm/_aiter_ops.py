@@ -3001,6 +3001,26 @@ class rocm_aiter_ops:
 
     @staticmethod
     @functools.cache
+    def _small_m_gemm_importable() -> bool:
+        try:
+            from aiter.ops.asm import gemm_a16w16_small_m  # noqa: F401
+
+            return True
+        except (ImportError, ModuleNotFoundError):
+            return False
+
+    @classmethod
+    @if_aiter_supported
+    def is_small_m_gemm_available(cls) -> bool:
+        """Check if AITER's gfx942 BF16 GEMM kernels for a few rows can run here."""
+        from vllm.platforms.rocm import on_gfx942
+
+        return (
+            cls.is_linear_enabled() and on_gfx942() and cls._small_m_gemm_importable()
+        )
+
+    @staticmethod
+    @functools.cache
     def _kda_gluon_prefill_importable() -> bool:
         try:
             from aiter.ops.triton.attention.chunk_kda import chunk_kda  # noqa: F401

@@ -603,6 +603,21 @@ def rocm_unquantized_gemm_impl(
         out = ops.LLMM1(weight, x_view, 4)
         return out.reshape(*x.shape[:-1], weight.shape[0])
 
+    # Same bits as F.linear for m > cu_count; below that they match AITER's skinny GEMM
+    if (
+        bias is None
+        and x.dim() == 2
+        and m > cu_count
+        and rocm_aiter_ops.is_small_m_gemm_available()
+    ):
+        from aiter.ops.asm.gemm_a16w16_small_m import (
+            gemm_a16w16_small_m,
+            gemm_a16w16_small_m_supports,
+        )
+
+        if gemm_a16w16_small_m_supports(x, weight):
+            return gemm_a16w16_small_m(x, weight)
+
     # AITER's gfx950 FlyDSL A16W16 kernel addresses C with int32 offsets and
     # reads A/B through 4 GiB buffer descriptors (ROCm/aiter#6853).
     aiter_hgemm_unsafe = n * m >= 1 << 31 or max(n, m) * k * x.element_size() >= 1 << 32

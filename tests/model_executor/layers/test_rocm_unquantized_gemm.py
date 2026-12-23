@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -64,6 +66,69 @@ def test_rocm_unquantized_gemm_single_output_real_kernel(dtype, n):
     ref = torch.nn.functional.linear(x, weight, None)
 
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "available, supported, m, taken",
+    [
+        (True, True, 512, True),
+        (False, True, 512, False),
+        (True, False, 512, False),
+        (True, True, 128, False),
+    ],
+)
+def test_rocm_unquantized_gemm_aiter_small_m_path(
+    monkeypatch, available, supported, m, taken
+):
+    x = torch.randn(8, 64, dtype=torch.bfloat16)
+    weight = torch.randn(m, 64, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(utils, "use_aiter_triton_gemm", lambda *args: False)
+    monkeypatch.setattr(utils.rocm_aiter_ops, "is_tgemm_enabled", lambda: False)
+    monkeypatch.setattr(
+        utils.rocm_aiter_ops, "is_small_m_gemm_available", lambda: available
+    )
+    monkeypatch.setattr(utils.envs, "VLLM_ROCM_USE_SKINNY_GEMM", False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1x", lambda: False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx9", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1250", lambda: False)
+    monkeypatch.setattr(utils, "num_compute_units", lambda: 304)
+    kernel_mock = MagicMock(side_effect=lambda a, w: a @ w.t())
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.ops.asm.gemm_a16w16_small_m",
+        SimpleNamespace(
+            gemm_a16w16_small_m=kernel_mock,
+            gemm_a16w16_small_m_supports=lambda *args: supported,
+        ),
+    )
+
+    out = utils.rocm_unquantized_gemm_impl(x, weight, None)
+    ref = torch.nn.functional.linear(x, weight, None)
+
+    assert kernel_mock.called == taken
+    assert torch.allclose(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not utils.rocm_aiter_ops.is_small_m_gemm_available(),
+    reason="Needs AITER's gfx942 BF16 GEMM kernels for a few rows",
+)
+@pytest.mark.parametrize("n", [6, 11, 16])
+@pytest.mark.parametrize("m, k", [(7168, 1536), (6288, 7168)])
+def test_rocm_unquantized_gemm_aiter_small_m_same_bits_as_linear(n, m, k):
+    from aiter.ops.asm.gemm_a16w16_small_m import gemm_a16w16_small_m_supports
+
+    torch.manual_seed(0)
+    x = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    assert gemm_a16w16_small_m_supports(x, weight)
+
+    out = utils.rocm_unquantized_gemm_impl(x, weight, None)
+    ref = torch.nn.functional.linear(x, weight, None)
+
+    assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
 
 
 def test_rocm_unquantized_gemm_makes_skinny_activation_contiguous(monkeypatch):
